@@ -224,10 +224,12 @@
 
   footer{display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:rgba(226,238,252,.95);font-weight:500;text-shadow:var(--ink-edge);position:relative;z-index:3}
   .badge{
-    font-family:var(--font-mono);letter-spacing:.14em;text-transform:uppercase;
+    font-family:var(--font-mono);letter-spacing:.06em;
     display:inline-flex;align-items:center;gap:7px;
   }
   .badge::before{content:'';width:5px;height:5px;border-radius:50%;background:#3ddc84;box-shadow:0 0 8px #3ddc84}
+  /* 右下角计时：启动器主循环的墙上秒数（与日志 +XX.XXs 同源）。
+     明细行里的 CPU 是进程树累计 CPU-秒（多核并行时可以大于秒数），两者不是一回事。 */
   .clock{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
 
   .ready .spark::after{animation:none;opacity:0}
@@ -269,15 +271,15 @@
         <div class="spark" id="spark"></div>
       </div>
       <div class="meta">
-        <div class="item"><span class="k">LOADING</span><span id="detail">active 0 / 0</span></div>
+        <div class="item"><span class="k">加载中</span><span id="detail">已激活 0 / 0</span></div>
         <div class="pct"><span id="pct">0</span><small>%</small></div>
       </div>
     </div>
   </div>
 
   <footer>
-    <div class="badge" id="badge">live progress · plugin activation</div>
-    <div class="clock" id="elapsed">0.0s</div>
+    <div class="badge" id="badge">实时进度 · 加载引擎</div>
+    <div class="clock" id="elapsed">启动 0.0s</div>
   </footer>
 </div>
 
@@ -286,6 +288,7 @@
   const stateUrl = new URL('./state.json', location.href).href;
   const el = id => document.getElementById(id);
   const fill = el('fill'), spark = el('spark'), pctEl = el('pct');
+  const badge = el('badge');
   const stageEl = el('stage'), detailEl = el('detail'), elapsed = el('elapsed');
   const body = document.body;
 
@@ -308,7 +311,11 @@
 
   let shown = 0, target = 0, ready = false;
   let lastPctSeen = -1, lastPctChangeAt = Date.now();
-  const start = Date.now();
+  // 兜底秒表：state.json 还没写出来之前用它。
+  // 权威计时由 state.json 的 elapsed 提供（与日志 +XX.XXs 同一起点），
+  // 拿到之后把兜底秒表对齐到同一个原点，两个数不会跳。
+  let start = Date.now();
+  let stateElapsed = null, stateAt = Date.now();
 
   // 背景视频：加载失败时退回 CSS 深海渐变，并提示素材未就位
   const bg = el('bg');
@@ -345,8 +352,13 @@
     if (d > 0.05) shown = Math.min(target, shown + Math.max(0.4, d * 0.14));
     else shown = target;
     paint(shown);
-    const t = (Date.now() - start) / 1000;
-    elapsed.textContent = t.toFixed(1) + 's';
+    // 右下角计时：优先用 state.json 的权威值（与日志 +XX.XXs 同源），
+    // 并按收到时刻往后推算，这样既平滑又和日志同一个口径；
+    // 还没拿到 state.json 时用页面自己的秒表兜底。
+    const t = stateElapsed !== null
+      ? stateElapsed + (Date.now() - stateAt) / 1000
+      : (Date.now() - start) / 1000;
+    elapsed.textContent = '启动 ' + t.toFixed(1) + 's';
     requestAnimationFrame(loop);
   }
   loop();
@@ -360,6 +372,16 @@
         if (s.pct !== lastPctSeen) { lastPctSeen = s.pct; lastPctChangeAt = Date.now(); }
         target = s.pct;
       }
+      // 权威计时：以 state.json 的 elapsed 为准，并把兜底秒表对齐到同一个原点，
+      // 这样在拿到第一份 state 之前/之后，显示的数不会跳。
+      if (typeof s.elapsed === 'number') {
+        if (stateElapsed === null) { start = Date.now() - s.elapsed * 1000; }
+        stateElapsed = s.elapsed;
+        stateAt = Date.now();
+      }
+      // 当前正在进行的任务类型（加载引擎 / 加载插件 / 加载服务 / 呈现界面）。
+      // 它和进度条的分段来自同一个阶段变量，所以 badge 说哪一段，条就在哪一段。
+      if (s.type) { badge.textContent = '实时进度 · ' + s.type; }
       // 百分比 1.8 秒没动 = 进入等待态（数字和条一起停，只让火花点呼吸）
       const waiting = !s.ready && (Date.now() - lastPctChangeAt > 1800);
       body.classList.toggle('waiting', waiting);

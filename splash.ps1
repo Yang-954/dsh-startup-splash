@@ -1,4 +1,7 @@
-# splash.ps1 — DSH 启动面板（HTML/CSS 渲染 + 真实插件激活进度）
+# splash.ps1 — DSH 启动面板（HTML/CSS 渲染 + 真实启动进度）
+#
+# 四段进度：①启动引擎（进程树 + 累计 CPU）②加载插件（fiber 激活计数）
+#           ③准备服务（等 MCP 与作用域）④呈现界面（就绪 → 窗口可见）
 #
 # 面板：Edge app 模式加载 ui\splash.html（独立 user-data-dir，不污染日常浏览器）
 # 数据：观察者 progress 快照 -> 写入 ui\state.json -> HTML 轮询渲染
@@ -98,6 +101,19 @@ if (-not $ExePath) {
         throw '找不到 DeepSeek Harness.exe。请用 -ExePath 指定，或设置 DSH_INSTALL_DIR 环境变量。'
     }
 }
+
+# ---- DSH 侧路径标记 ----
+# 用来认「与父子链无关、但确实属于 DSH」的进程。
+# MCP 工具链（windows-mcp.exe 及其 venv 里的 python.exe）就是这种：
+# venv 的 python.exe 实际映像落在 uv 的 python 目录里，只有命令行里带 ~/.dsh 才认得出。
+$script:dshHome = [Environment]::GetEnvironmentVariable('DSH_HOME')
+if (-not $script:dshHome) { $script:dshHome = Join-Path $env:USERPROFILE '.dsh' }
+$script:dshInstallDir = Split-Path -Parent $ExePath
+# 映像路径前缀：命中即算 DSH 的进程
+$script:dshPathRoots = @($script:dshInstallDir, $script:dshHome) | Where-Object { $_ }
+# 命令行子串：只认 ~/.dsh（安装目录太容易出现在无关命令行里，会误伤）
+$script:dshCmdRoots = @($script:dshHome) | Where-Object { $_ }
+
 $edgeBin = Find-Edge
 if (-not $edgeBin) {
     Write-Output 'WARN: 找不到 Microsoft Edge，面板将无法显示（启动流程仍会继续）'
@@ -152,12 +168,19 @@ $oldRotated = Join-Path $runtime 'splash.1.log'
 if (Test-Path $oldRotated) { Remove-Item $oldRotated -Force -ErrorAction SilentlyContinue }
 
 # 常开句柄写日志：Out-File -Append 每行都要 open/close 一次，600 行日志就是 600 次
+# 独占写入（FileShare.Read）：别的实例拿不到写句柄，日志就不会被两个进程交错写花。
+# 实测 2026-11-23 10:16 那轮：连点了两次启动器，两个 StreamWriter 在同一位置交错写，
+# 日志出现「20262026-11-23」这种拼接行、汇总行被写花，完全没法审。
+# 拿不到独占句柄就说明已经有实例在写这个日志 → 改写自己的独立日志，绝不混写。
 $script:logWriter = $null
+$script:logPath = $logFile
 try {
-    $fs = [System.IO.File]::Open($logFile, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+    $fs = [System.IO.File]::Open($logFile, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
     $script:logWriter = New-Object System.IO.StreamWriter($fs, (New-Object System.Text.UTF8Encoding($false)))
     $script:logWriter.AutoFlush = $true
-} catch { }
+} catch {
+    $script:logPath = Join-Path $runtime ("splash.{0}.log" -f $PID)
+}
 
 if ($droppedLog) { Say ("  已裁剪 splash.log：删除最旧的 $droppedLog 轮，保留最近 $KeepRuns 轮") }
 if ($droppedObs) { Say ("  已裁剪 observer.jsonl：删除最旧的 $droppedObs 轮，保留最近 $KeepRuns 轮") }
@@ -167,7 +190,7 @@ function Say([string]$m) {
     $script:lastSayAt = Get-Date
     try {
         if ($script:logWriter) { $script:logWriter.WriteLine($line) }
-        else { $line | Out-File -Append -Encoding utf8 $logFile }
+        else { $line | Out-File -Append -Encoding utf8 $script:logPath }
     } catch { }
 }
 
@@ -180,8 +203,15 @@ function Read-Shared([string]$path) {
     } catch { return '' }
 }
 
-function Write-State([double]$pct, [string]$stage, [string]$detail, [bool]$ready) {
+function Write-State([double]$pct, [string]$stage, [string]$detail, [bool]$ready, [double]$elapsed = -1, [string]$type = '') {
     $obj = [ordered]@{ pct = [math]::Round($pct, 1); stage = $stage; detail = $detail; ready = $ready }
+    # 权威计时：和日志里的「+XX.XXs」同一个起点、同一个口径。
+    # 面板右下角那个秒表以前是页面自己从加载完成开始数的，
+    # 于是它比日志多出一段 Edge 冷启动时间，和进度也对不上——现在统一到这里。
+    if ($elapsed -ge 0) { $obj['elapsed'] = [math]::Round($elapsed, 1) }
+    # 当前正在进行的任务类型（加载引擎 / 加载插件 / 加载服务 / 呈现界面）。
+    # 面板 badge 直接显示它，进度条的分段也由同一个阶段变量决定 —— 两者不会各说各话。
+    if ($type) { $obj['type'] = $type }
     try {
         [System.IO.File]::WriteAllText($statePath, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
     } catch { }
@@ -260,6 +290,144 @@ function Update-FromHook {
     return $newActs
 }
 
+# ---- 进程树快照：一次 WMI 枚举，多处复用 ----
+#
+# 【为什么必须校验创建时间】
+#   Windows 的 ParentProcessId 记的是「创建时的父 pid」。父进程退出后，这个 pid 会被
+#   回收给别的进程；于是「扫描时刻的父子图」会把老进程挂到 DSH 名下。
+#   实测 2026-11-17 17:41 那轮：WPS 办公的 wps.exe / wpscloudsvr.exe 被当成 DSH 的
+#   子进程，累计 CPU 从 17.5s 跳到 82.3s、内存 +65MB、进程数 15→23。
+#   判据：父进程的创建时间必须早于子进程，否则这条边是 pid 复用造出来的假边。
+#
+# 【三条归属规则】任一命中就算 DSH 的进程：
+#   ① 链：从 mainPid 往下走，只走校验过的边；
+#   ② 路径：映像路径或命令行落在 DSH 侧目录（安装目录 / ~/.dsh）下 —— 与链无关也认；
+#   ③ 接回：父进程已退出、但那个 pid 曾经属于 DSH 的子进程，接回树里。
+#          不接回的话，正在干活的进程会被永久漏算，表现为「CPU 数字不动」。
+#
+# 早于 DSH 主进程创建的进程一律不进树：启动过程里不存在继承来的进程。
+function Get-ProcessTreeSnapshot {
+    param([int]$RootPid)
+    $snap = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+    if (-not $snap) { return $null }
+    $byId = @{}
+    foreach ($pr in $snap) { $byId[[int]$pr.ProcessId] = $pr }
+    $rootCreated = $null
+    if ($byId.ContainsKey($RootPid)) { $rootCreated = $byId[$RootPid].CreationDate }
+    # 父子索引（带创建时间单调性校验：父必须早于子创建）
+    $byParent = @{}
+    foreach ($pr in $snap) {
+        $pp = [int]$pr.ParentProcessId
+        if ($pp -le 4) { continue }
+        $parent = $byId[$pp]
+        if ($null -eq $parent) { continue }
+        if ($parent.CreationDate -ge $pr.CreationDate) { continue }
+        if (-not $byParent.ContainsKey($pp)) { $byParent[$pp] = New-Object System.Collections.Generic.List[object] }
+        $byParent[$pp].Add($pr)
+    }
+    return [pscustomobject]@{ Snapshot = $snap; ById = $byId; ByParent = $byParent; RootCreated = $rootCreated }
+}
+
+# 判断一个进程是否「DSH 侧」（路径命中，与父子链无关）
+function Test-DshSidePath {
+    param($Proc)
+    $exe = ''; $cmd = ''
+    try { $exe = [string]$Proc.ExecutablePath } catch { $exe = '' }
+    try { $cmd = [string]$Proc.CommandLine } catch { $cmd = '' }
+    if (-not $exe -and -not $cmd) { return $false }
+    foreach ($r in $script:dshPathRoots) {
+        if ($exe -and $exe.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    foreach ($r in $script:dshCmdRoots) {
+        if ($cmd -and $cmd.IndexOf($r, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    return $false
+}
+
+# ---- 整棵进程树的累计 CPU / 内存 ----
+# 三个要点：
+#   1. 逐进程 try/catch：某个进程刚退出导致 .TotalProcessorTime 抛异常时，
+#      只跳过它，不打断整轮累加（原来 catch 是空的，一次异常就让整轮 CPU 归零，
+#      面板会闪成「CPU 0s」）。
+#   2. 进程退出后 Get-Process 取不到它 → 用记录的峰值顶上，
+#      否则累计值会凭空少一块（实测 16.2s → 15.0s 倒退）。
+#   3. 累计值只增不减：取 max(本轮, 历史)，任何一轮都不允许比上一轮小。
+# 进程归属来自 $script:treePids（由带创建时间校验的进程树快照维护），
+# 这里**不再自己扫一遍 WMI**——那正是主循环最大的开销来源。
+function Get-TreeCpuUsage {
+    $cpuSec = 0.0; $memMb = 0
+    try {
+        $allProc = Get-Process -ErrorAction SilentlyContinue
+        $script:livePids.Clear()
+        foreach ($dp in $allProc) {
+            $id3 = [int]$dp.Id
+            if (-not $script:treePids.Contains($id3)) { continue }
+            # pid 复用防护：treePids 记的是**号**，号被系统回收后会指向别的进程
+            # （和「假父子」同一个机制）。ownedMeta 记着这个号当初的创建时间，
+            # 对不上就说明号被回收了 → 当前这个进程不是 DSH 的，不计它的 CPU。
+            $meta = $script:ownedMeta[$id3]
+            if ($null -ne $meta -and $null -ne $meta.Created) {
+                $st = $null
+                try { $st = $dp.StartTime } catch { $st = $null }
+                if ($null -ne $st -and [math]::Abs(($st - $meta.Created).TotalSeconds) -gt 2) {
+                    [void]$script:treePids.Remove($id3)
+                    [void]$script:cpuPeak.Remove($id3)
+                    continue
+                }
+            }
+            $t3 = $null
+            try { $t3 = $dp.TotalProcessorTime.TotalSeconds } catch { $t3 = $null }
+            if ($null -eq $t3) {
+                # 读不到（进程刚好退出）：退回已记录的峰值
+                if (-not $script:cpuPeak.ContainsKey($id3)) { continue }
+                $t3 = [double]$script:cpuPeak[$id3]
+                [void]$script:livePids.Add($id3)
+            } else {
+                [void]$script:livePids.Add($id3)
+                # 记住每个进程的 CPU 峰值：进程退出后 Get-Process 就取不到了，
+                # 它的 CPU 贡献会凭空消失，导致累计值倒退。
+                if (-not $script:cpuPeak.ContainsKey($id3) -or $t3 -gt $script:cpuPeak[$id3]) {
+                    $script:cpuPeak[$id3] = $t3
+                }
+            }
+            $cpuSec += $t3
+            try { $memMb += [math]::Round($dp.WorkingSet64 / 1MB) } catch { }
+        }
+        # 加上所有「当前不存活」进程的峰值（含刚退出的和更早退出的）
+        foreach ($id4 in $script:cpuPeak.Keys) {
+            if (-not $script:livePids.Contains($id4)) { $cpuSec += [double]$script:cpuPeak[$id4] }
+        }
+        # 累计值只增不减
+        if ($cpuSec -lt $script:cpuSecLast) { $cpuSec = $script:cpuSecLast }
+        $script:cpuSecLast = $cpuSec
+    } catch { }
+    return [pscustomobject]@{ Cpu = $cpuSec; Mem = $memMb }
+}
+
+# ---- 运行锁：同一时刻只允许一个启动器实例 ----
+# 症状（2026-11-23 10:16 那轮）：连点了两次启动器，两个实例同时写同一个日志，
+# 日志被交错写花（「20262026-11-23」这种拼接行），而且第二个实例会因为
+# DSH 单实例而立刻退出，把一份「未就绪」的汇总混进日志。
+# 锁文件里存着持有者的 pid；锁在且那个 pid 还活着 = 已经有一次启动在进行。
+$lockFile = Join-Path $runtime '.splash.lock'
+$lockHeld = $false
+try {
+    if (Test-Path $lockFile) {
+        $oldPid = 0
+        try { $oldPid = [int](Get-Content $lockFile -Raw).Trim() } catch { $oldPid = 0 }
+        $alive = $false
+        if ($oldPid -gt 0) { $alive = [bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue) }
+        if ($alive) {
+            Say "ABORT another splash instance is running (pid=$oldPid)"
+            $msg = "上一次启动还在进行中（PID $oldPid）。`r`n请等它结束，或先关掉那个窗口。"
+            [System.Windows.Forms.MessageBox]::Show($msg, '无法启动：已有启动器在运行') | Out-Null
+            exit 0
+        }
+    }
+    [System.IO.File]::WriteAllText($lockFile, "$PID")
+    $lockHeld = $true
+} catch { }
+
 # ---- 已有实例 ----
 $existing = Get-CimInstance Win32_Process |
     Where-Object { $_.Name -eq 'DeepSeek Harness.exe' -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'dsh-desktop-host' }
@@ -268,6 +436,7 @@ if (-not $Demo -and -not $NoLaunch -and $existing) {
     Say "ABORT existing instance(s): $pids"
     $msg = "DeepSeek Harness 已在运行（PID $pids）。`r`n请先从托盘图标右键退出，再运行本启动器。"
     [System.Windows.Forms.MessageBox]::Show($msg, '无法启动：已有实例在运行') | Out-Null
+    if ($lockHeld) { try { Remove-Item $lockFile -Force -ErrorAction SilentlyContinue } catch { } }
     exit 0
 }
 Say ("splash start demo=" + $Demo + " noLaunch=" + $NoLaunch)
@@ -360,10 +529,15 @@ $windowSeen = $false
 # 之前阶段③用时间缓动，会出现「数字冻结但条在爬」的观感矛盾。
 # 实测 384 个组件在 3 秒内激活完，之后 6 秒是 MCP/作用域等待——那段时间
 # 条和数字一起停，靠文案与呼吸动效说明仍在工作。
-$W1 = 37.0; $W2 = 54.0; $W3 = 9.0
+# 四段进度带：每段对应面板 badge 上的一个「任务类型」，一一对应，不多不少。
+# 带宽按实测时间占比定（实测 6.2 / 2.6 / 6.3 / 1.6 秒 ≈ 37% / 16% / 37% / 10%）。
+# 旧版是三段（引擎 37% / 插件 54% / 界面 9%），阶段③「准备服务」被并进了插件段 ——
+# 结果「加载服务」这一类在进度条上根本没有对应的段，badge 与条对不上。
+$W1 = 37.0; $W2 = 17.0; $W3 = 37.0; $W4 = 9.0
 $P1 = $W1                 # 37  引擎 → 插件
-$P2 = $P1 + $W2           # 91  插件 → 界面
-$P3 = $P2 + $W3           # 100 界面完成
+$P2 = $P1 + $W2           # 54  插件 → 服务
+$P3 = $P2 + $W3           # 91  服务 → 界面
+$P4 = 100.0               # 100 全部完成
 $bootKinds = @('main', 'gpu-process', 'renderer', 'utility', 'host')
 
 # 预期组件总数：跨轮缓存，让「已激活 N / M」的分母稳定，条形也就能按计数推进
@@ -396,10 +570,13 @@ $cpuAtMount = 0.0
 $curPhase = 1
 $seenProcs = @{}          # 进程树里见过的 pid → 名字（含 conhost，仅用于日志）
 $script:treePids = New-Object System.Collections.Generic.HashSet[int]   # 用于 CPU/内存统计
-$script:lastCpuProbe = (Get-Date).AddSeconds(-10)
+$script:ownedMeta = @{}   # pid → @{ Created; Name }：这个 pid 曾经属于 DSH 时的元信息
+$script:cpuSecLast = 0.0  # 累计 CPU 的历史最大值（只增不减）
 $script:cpuPeak = @{}     # pid -> 该进程的 CPU 峰值（进程退出后仍保留）
 $script:livePids = New-Object System.Collections.Generic.HashSet[int]  # 本轮存活的 pid
 $script:svcSeen = @{}     # 功能进程（排除 conhost）的累计集合，用于「服务 N」
+$svcAtServe = 0           # 进入「加载服务」段时的服务进程数（这一段的起点）
+$serveStarted = $false    # 「加载服务」段是否已经进入过
 $procCount = 0
 $svcCount = 0             # 非 electron、非 conhost 的子孙进程数（node / python / windows-mcp / pwsh…）
 $bootProbeMs = 800
@@ -408,10 +585,13 @@ $mainPid = if ($app) { $app.Id } else { 0 }
 # 累计 CPU 预期值（跨轮缓存，用来给阶段 1 定分母）
 $cpuFile = Join-Path $runtime 'cache-cpu.json'
 $expectedCpu = 6.0
+# 阶段③「加载服务」这一段预期会拉起几个 MCP 服务进程（跨轮缓存，给这一段定分母）
+$expectedServe = 7
 try {
     if (Test-Path $cpuFile) {
         $c = Get-Content $cpuFile -Raw | ConvertFrom-Json
         if ($c.cpu) { $expectedCpu = [double]$c.cpu }
+        if ($c.serve) { $expectedServe = [int]$c.serve }
     }
 } catch { }
 Say '--- 本次启动追踪 ---'
@@ -468,126 +648,115 @@ while ($true) {
 # 免得「1 直接跳到 4」；3 秒后放慢到 800ms，进入等待服务后再放到 1200ms
         $bootProbeMs = if ($hookSeen) { 1200 } elseif ($el -lt 3) { 300 } else { 800 }
         try {
-            $snap = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
-            $byParent = @{}
-            foreach ($pr in $snap) {
-                $pp = [int]$pr.ParentProcessId
-                # 只有 id>4 的父进程才进索引；否则 ParentProcessId=0 会把
-                # System Idle / System / smss 这些系统根进程全卷进来
-                if ($pp -le 4) { continue }
-                if (-not $byParent.ContainsKey($pp)) { $byParent[$pp] = New-Object System.Collections.Generic.List[object] }
-                $byParent[$pp].Add($pr)
-            }
-            $found = @{}
-            # 树根（主进程）本身永远不会被遍历到 —— 遍历是从它的子进程开始的。
-            # 所以 main 必须手工记上，而且也要进 $seenProcs，否则面板的
-            # 「进程 N」永远停在 4（gpu/utility/renderer/host），到不了 5。
-            $found['main'] = 1
-            $rootKey = [int]$mainPid
-            if (-not $seenProcs.ContainsKey($rootKey)) {
-                $seenProcs[$rootKey] = 'DeepSeek Harness.exe'
-                [void]$script:treePids.Add($rootKey)
-                $procCount = $seenProcs.Count
-                Say ("  [进程] +{0,6:N2}s  {1,-22} pid={2}" -f $el, '主进程(main)', $rootKey)
-            }
-            $queue = New-Object System.Collections.Generic.Queue[object]
-            if ($byParent.ContainsKey([int]$mainPid)) { foreach ($c in $byParent[[int]$mainPid]) { $queue.Enqueue($c) } }
-            $visited = 0
-            while ($queue.Count -gt 0 -and $visited -lt 200) {
-                $c = $queue.Dequeue()
-                $visited++
-                $cl = [string]$c.CommandLine
-                $nm = [string]$c.Name
-                $role = ''
-                if ($cl -match '--type=([a-zA-Z-]+)') { $found[$Matches[1]] = 1; $role = 'electron:' + $Matches[1] }
-                elseif ($cl -match 'dsh-desktop-host') { $found['host'] = 1; $role = '宿主(host)' }
-                elseif ($nm -eq 'DeepSeek Harness.exe') { $role = 'DSH 子进程' }
-                else { $role = $nm }
-                # conhost.exe 是每个控制台进程的附庸，不算「DSH 的功能进程」，
-                # 计入会让数字虚高（实测一次启动能冒出 6 个以上）
-                $isConsole = $nm -eq 'conhost.exe'
-                # powershell / pwsh 是 DSH 起来后为用户拉起的终端工具，
-                # 不属于启动链（实测阶段 4 才出现，会把进程数从 17 顶到 21，
-                # 误导「启动还在继续」的判断）。同样不计入。
-                $isShellTool = $nm -match '^(powershell|pwsh)\.exe$'
-                $key = [int]$c.ProcessId
-                if (-not $seenProcs.ContainsKey($key)) {
-                    $seenProcs[$key] = $nm
-                    [void]$script:treePids.Add($key)
-                    if (-not $isConsole -and -not $isShellTool) { $script:svcSeen[$key] = $nm }
+            # 全量 WMI 枚举实测 ~300ms，是主循环最大的开销来源。
+            # 这里做成「一次快照、多处复用」：CPU/内存统计不再自己再扫一遍。
+            # 原来两处扫描叠加 ≈ 每秒有 1.05 秒耗在 WMI 上，主循环周期被拖到 1.5~1.7s
+            # （设计目标是 130ms），面板刷新根本跟不上，也让人以为「没动」。
+            $tree = Get-ProcessTreeSnapshot -RootPid $mainPid
+            if ($tree) {
+                $found = @{}
+                # 树根（主进程）本身永远不会被遍历到 —— 遍历是从它的子进程开始的。
+                # 所以 main 必须手工记上，而且也要进 $seenProcs，否则面板的
+                # 「进程 N」永远停在 4（gpu/utility/renderer/host），到不了 5。
+                $found['main'] = 1
+                $rootKey = [int]$mainPid
+                if (-not $seenProcs.ContainsKey($rootKey)) {
+                    $seenProcs[$rootKey] = 'DeepSeek Harness.exe'
+                    [void]$script:treePids.Add($rootKey)
+                    $script:ownedMeta[$rootKey] = @{ Created = $tree.RootCreated; Name = 'DeepSeek Harness.exe' }
                     $procCount = $seenProcs.Count
-                    $svcCount = $script:svcSeen.Count
-                    $tag = if ($isConsole) { 'conhost(附庸)' } elseif ($isShellTool) { 'shell工具(非启动链)' } else { $role }
-                    Say ("  [进程] +{0,6:N2}s  {1,-22} pid={2}" -f $el, $tag, $key)
+                    Say ("  [进程] +{0,6:N2}s  {1,-22} pid={2}" -f $el, '主进程(main)', $rootKey)
                 }
-                if ($byParent.ContainsKey($key)) { foreach ($g in $byParent[$key]) { $queue.Enqueue($g) } }
+                $queue = New-Object System.Collections.Generic.Queue[object]
+                if ($tree.ByParent.ContainsKey($rootKey)) { foreach ($c in $tree.ByParent[$rootKey]) { $queue.Enqueue($c) } }
+                $visited = 0
+                while ($queue.Count -gt 0 -and $visited -lt 200) {
+                    $c = $queue.Dequeue()
+                    $visited++
+                    $cl = [string]$c.CommandLine
+                    $nm = [string]$c.Name
+                    $role = ''
+                    if ($cl -match '--type=([a-zA-Z-]+)') { $found[$Matches[1]] = 1; $role = 'electron:' + $Matches[1] }
+                    elseif ($cl -match 'dsh-desktop-host') { $found['host'] = 1; $role = '宿主(host)' }
+                    elseif ($nm -eq 'DeepSeek Harness.exe') { $role = 'DSH 子进程' }
+                    else { $role = $nm }
+                    # conhost.exe 是每个控制台进程的附庸，不算「DSH 的功能进程」，
+                    # 计入会让数字虚高（实测一次启动能冒出 6 个以上）
+                    $isConsole = $nm -eq 'conhost.exe'
+                    # powershell / pwsh 是 DSH 起来后为用户拉起的终端工具，
+                    # 不属于启动链（实测阶段 4 才出现，会把进程数从 17 顶到 21，
+                    # 误导「启动还在继续」的判断）。同样不计入。
+                    $isShellTool = $nm -match '^(powershell|pwsh)\.exe$'
+                    $key = [int]$c.ProcessId
+                    if (-not $seenProcs.ContainsKey($key)) {
+                        $seenProcs[$key] = $nm
+                        [void]$script:treePids.Add($key)
+                        $script:ownedMeta[$key] = @{ Created = $c.CreationDate; Name = $nm }
+                        if (-not $isConsole -and -not $isShellTool) { $script:svcSeen[$key] = $nm }
+                        $procCount = $seenProcs.Count
+                        $svcCount = $script:svcSeen.Count
+                        $tag = if ($isConsole) { 'conhost(附庸)' } elseif ($isShellTool) { 'shell工具(非启动链)' } else { $role }
+                        Say ("  [进程] +{0,6:N2}s  {1,-22} pid={2}" -f $el, $tag, $key)
+                    }
+                    if ($tree.ByParent.ContainsKey($key)) { foreach ($g in $tree.ByParent[$key]) { $queue.Enqueue($g) } }
+                }
+
+                # ② 路径命中 / ③ 接回：链走不到、但确实属于 DSH 的进程
+                #    —— 漏掉它们就等于漏掉它们烧的 CPU，数字会「卡住不动」。
+                if ($tree.RootCreated) {
+                    foreach ($pr in $tree.Snapshot) {
+                        $cid = [int]$pr.ProcessId
+                        if ($script:treePids.Contains($cid)) { continue }
+                        if ($pr.CreationDate -lt $tree.RootCreated) { continue }
+                        $tag = ''
+                        if (Test-DshSidePath $pr) {
+                            $tag = 'DSH侧(路径)'
+                        } else {
+                            $pp = [int]$pr.ParentProcessId
+                            if ($pp -le 4) { continue }
+                            if ($tree.ById.ContainsKey($pp)) { continue }        # 父还在：已连边或是假边，不接回
+                            if (-not $script:ownedMeta.ContainsKey($pp)) { continue }  # 那个 pid 从来不属于 DSH
+                            $owned = $script:ownedMeta[$pp]
+                            if ($null -eq $owned.Created) { continue }
+                            if ($pr.CreationDate -le $owned.Created) { continue }     # 比 DSH 拥有该 pid 时还老 -> 假边
+                            $tag = 'DSH侧(接回)'
+                        }
+                        $nm2 = [string]$pr.Name
+                        [void]$script:treePids.Add($cid)
+                        $script:ownedMeta[$cid] = @{ Created = $pr.CreationDate; Name = $nm2 }
+                        $seenProcs[$cid] = $nm2
+                        $procCount = $seenProcs.Count
+                        if ($nm2 -ne 'conhost.exe' -and $nm2 -notmatch '^(powershell|pwsh)\.exe$') {
+                            $script:svcSeen[$cid] = $nm2
+                            $svcCount = $script:svcSeen.Count
+                        }
+                        Say ("  [进程] +{0,6:N2}s  {1,-22} pid={2}" -f $el, $tag, $cid)
+                    }
+                }
+                # 计数统一在探针末尾刷新一次，避免心跳读到「上一轮」的旧值
+                $procCount = $seenProcs.Count
+                $svcCount = $script:svcSeen.Count
+                $seenKinds = @($bootKinds | Where-Object { $found.ContainsKey($_) }).Count
             }
-            # 计数统一在探针末尾刷新一次，避免心跳读到「上一轮」的旧值
-            $procCount = $seenProcs.Count
-            $svcCount = $script:svcSeen.Count
-            $seenKinds = @($bootKinds | Where-Object { $found.ContainsKey($_) }).Count
         } catch { }
     }
 
-    # CPU / 内存：必须统计【整棵进程树】，不能只看 DeepSeek Harness.exe。
+    # CPU / 内存：统计【整棵进程树】，不能只看 DeepSeek Harness.exe。
     # 实测：等待 MCP 那 6 秒里真正在烧 CPU 的是 python.exe / windows-mcp.exe /
     # node.exe（它们由宿主拉起，但进程名不是 DeepSeek Harness），只统计 DSH 自己
     # 会导致 CPU 数字在那段时间完全冻结（用户看到的「CPU 12.8s 不动」就是这个）。
     #
-    # 另外：进程树探针 800~1200ms 才跑一次，新进程会有延迟才进 $treePids。
-    # 所以这里【每次都重新取一遍整棵树】，用主进程 pid 现走一次父子关系，
-    # 保证 MCP 子进程一出现就被计入（Get-CimInstance 全量约 110ms，
-    # 但只在观察者挂载前每轮跑，代价可接受；挂载后改为 400ms 节流）。
-    $cpuSec = 0.0; $memMb = 0
-    try {
-        if ($mainPid -gt 4 -and ((Get-Date) - $script:lastCpuProbe).TotalMilliseconds -ge 400) {
-            $script:lastCpuProbe = Get-Date
-            $snapC = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
-            $byPar = @{}
-            foreach ($pr in $snapC) {
-                $pp = [int]$pr.ParentProcessId
-                if ($pp -le 4) { continue }
-                if (-not $byPar.ContainsKey($pp)) { $byPar[$pp] = New-Object System.Collections.Generic.List[int] }
-                $byPar[$pp].Add([int]$pr.ProcessId)
-            }
-            $fresh = New-Object System.Collections.Generic.HashSet[int]
-            [void]$fresh.Add([int]$mainPid)
-            $q2 = New-Object System.Collections.Generic.Queue[int]
-            $q2.Enqueue([int]$mainPid)
-            $guard = 0
-            while ($q2.Count -gt 0 -and $guard -lt 300) {
-                $cur = $q2.Dequeue()
-                $guard++
-                if ($byPar.ContainsKey($cur)) {
-                    foreach ($child in $byPar[$cur]) {
-                        if ($fresh.Add($child)) { $q2.Enqueue($child) }
-                    }
-                }
-            }
-            foreach ($id2 in $fresh) { [void]$script:treePids.Add($id2) }
-        }
-        # 用累计集合统计（进程退出后 Get-Process 取不到，自然不再计入）
-        $allProc = Get-Process -ErrorAction SilentlyContinue
-        $script:livePids.Clear()
-        foreach ($dp in $allProc) {
-            $id3 = [int]$dp.Id
-            if (-not $script:treePids.Contains($id3)) { continue }
-            [void]$script:livePids.Add($id3)
-            $t3 = $dp.TotalProcessorTime.TotalSeconds
-            $cpuSec += $t3
-            $memMb += [math]::Round($dp.WorkingSet64 / 1MB)
-            # 记住每个进程的 CPU 峰值：进程退出后 Get-Process 就取不到了，
-            # 它的 CPU 贡献会凭空消失，导致累计值倒退（实测 16.2s → 15.0s）。
-            # 这里把退出进程的最终值保留下来，保证累计 CPU 只增不减。
-            if (-not $script:cpuPeak.ContainsKey($id3) -or $t3 -gt $script:cpuPeak[$id3]) {
-                $script:cpuPeak[$id3] = $t3
-            }
-        }
-        # 加上所有「当前不存活」进程的峰值（含刚退出的和更早退出的）
-        foreach ($id4 in $script:cpuPeak.Keys) {
-            if (-not $script:livePids.Contains($id4)) { $cpuSec += $script:cpuPeak[$id4] }
-        }
-    } catch { }
+    # 三个要点（详见 Get-TreeCpuUsage 的注释）：
+    #   1. 进程归属由上面的进程树快照决定（带创建时间校验），这里不再自己扫 WMI ——
+    #      原来这里每 400ms 一次全量 Get-CimInstance（实测 ~300ms），和探针的扫描
+    #      叠加后每秒有 1.05 秒耗在 WMI 上，主循环周期被拖到 1.5~1.7s。
+    #   2. 逐进程 try/catch：某个进程刚退出导致 .TotalProcessorTime 抛异常时，
+    #      只跳过它，不打断整轮累加（原来 catch 是空的，异常会让 CPU 归零）。
+    #   3. 累计值只增不减：取 max(本轮, 历史)，杜绝进程退出导致的倒退与闪 0。
+#   4. pid 复用防护：见下面循环里的注释（树里记的是号，号会被回收）。
+    $usage = Get-TreeCpuUsage
+    $cpuSec = $usage.Cpu
+    $memMb = $usage.Mem
 
     # ---- 阶段 3 结束 / 4 开始：宿主就绪 ----
     $so = Read-Shared $stdout
@@ -674,11 +843,21 @@ while ($true) {
         $curPhase = $nowPhase
         $label = switch ($curPhase) {
             2 { '加载插件' }
-            3 { '准备服务' }
+            3 { '加载服务' }
             4 { '呈现界面' }
-            default { '启动引擎' }
+            default { '加载引擎' }
         }
         Say ("  === 阶段 {0}/4 · {1} ===  +{2,6:N2}s" -f $curPhase, $label, $el)
+        # 进入「加载服务」段时记下当时的服务进程数 —— 这一段用它自己的增量推进
+        if ($curPhase -eq 3 -and -not $serveStarted) { $serveStarted = $true; $svcAtServe = $svcCount }
+    }
+    # 当前正在进行的任务类型：**进度条的分段与面板 badge 共用这一个来源**，
+    # 所以 badge 说什么，条就一定在那一段上。
+    $phaseType = switch ($curPhase) {
+        2 { '加载插件' }
+        3 { '加载服务' }
+        4 { '呈现界面' }
+        default { '加载引擎' }
     }
 
     # ---- 合成进度：与「已激活 N / M」同一个时钟，整体只增不减 ----
@@ -693,11 +872,22 @@ while ($true) {
         $ratio2 = [math]::Min(1.0, $ps.active / [Math]::Max(1, $predTotal))
         $p = [math]::Max($p, $P1 + $W2 * $ratio2)
     }
-    if ($ready) {                                                        # ③ 界面（就绪 → 窗口）
-        if ($windowSeen) { $p = $P3 }
+    if ($curPhase -ge 3) {
+        # ③ 加载服务 54→91%：**这一段就是 MCP 服务一个个被拉起来**，
+        #    驱动它的是「MCP 服务进程数」的增量（windows-mcp.exe / node.exe / python.exe…）。
+        #    明细行里的「服务 N」与条同步上涨 —— 数字动，条才动。
+        #    不用时间缓动：那会让条在数字停住时自己往前爬，是假的。
+        $serveDelta = $svcCount - $svcAtServe
+        if ($serveDelta -lt 0) { $serveDelta = 0 }
+        $serveRatio = [math]::Min(1.0, $serveDelta / [Math]::Max(1, $expectedServe))
+        if ($ready) { $serveRatio = 1.0 }    # 服务已就绪，这一段走完
+        $p = [math]::Max($p, $P2 + $W3 * $serveRatio)
+    }
+    if ($ready) {                                                        # ④ 呈现界面 91→100%
+        if ($windowSeen) { $p = $P4 }
         else {
             $rt = ((Get-Date) - $readyAt).TotalSeconds
-            $p = [math]::Max($p, $P2 + ($W3 - 1.2) * (1 - [math]::Exp(-$rt / 0.8)))
+            $p = [math]::Max($p, $P3 + ($W4 - 1.2) * (1 - [math]::Exp(-$rt / 0.8)))
         }
     }
     $pct = [math]::Max($lastPct, [math]::Min(100.0, $p))
@@ -733,13 +923,13 @@ while ($true) {
     elseif ($nameFresh -and $nameShown) { $stage = "正在激活 $nameShown" }
     else { $stage = '正在加载插件' }
 
-    Write-State $pct $stage $detail $windowSeen
+    Write-State $pct $stage $detail $windowSeen $el $phaseType
 
     # ---- 收尾 ----
     if ($windowSeen) { Say ('  [完成] 关闭面板  +' + ('{0:N2}s' -f $el) + '  ' + [math]::Round($pct,1) + '%'); break }
     if ($ready -and $windowSeen -eq $false -and ((Get-Date) - $readyAt).TotalSeconds -gt 10) {
         Say '  [超时] 就绪后 10s 仍检测不到窗口，强制关闭'
-        Write-State 100 '即将完成' '窗口检测超时' $true
+        Write-State 100 '即将完成' '窗口检测超时' $true $el
         break
     }
     if ($app) {
@@ -785,17 +975,20 @@ try {
                 (New-Object System.Text.UTF8Encoding($false)))
         }
         # 阶段 1 的 CPU 分母同样跨轮缓存：本轮到挂载时用了多少 CPU，下轮就按这个估
+        # 阶段 3 的分母是「这一段拉起了几个 MCP 服务进程」，同样跨轮缓存
         if (-not $Demo -and $cpuAtMount -gt 0.5) {
+            $serveDeltaSeen = 0
+            if ($serveStarted) { $serveDeltaSeen = [Math]::Max(0, $svcCount - $svcAtServe) }
             [System.IO.File]::WriteAllText($cpuFile,
-                (ConvertTo-Json @{ cpu = [math]::Round($cpuAtMount, 2); procs = $procCount } -Compress),
+                (ConvertTo-Json @{ cpu = [math]::Round($cpuAtMount, 2); serve = $serveDeltaSeen; procs = $procCount } -Compress),
                 (New-Object System.Text.UTF8Encoding($false)))
         }
     } catch { }
     Say '=== 本次启动分段 ==='
     $rows = @(
-        @{ n = '① 启动引擎（进程启动 → 观察者挂载）'; d = $dEngine },
+        @{ n = '① 加载引擎（进程启动 → 观察者挂载）'; d = $dEngine },
         @{ n = '② 加载插件（首个激活 → 批量结束）'; d = $dPlugin },
-        @{ n = '③ 准备服务（收尾等待 → host 就绪）'; d = $dServe },
+        @{ n = '③ 加载服务（收尾等待 → host 就绪）'; d = $dServe },
         @{ n = '④ 呈现界面（就绪 → 窗口可见）'; d = $dWindow }
     )
     foreach ($r in $rows) {
@@ -813,3 +1006,5 @@ Stop-Panel
 Say 'splash done'
 # 释放日志句柄，避免下次运行被占用
 try { if ($script:logWriter) { $script:logWriter.Flush(); $script:logWriter.Dispose(); $script:logWriter = $null } } catch { }
+# 释放运行锁：下一次启动才能正常抢到
+if ($lockHeld) { try { Remove-Item $lockFile -Force -ErrorAction SilentlyContinue } catch { } }

@@ -1,4 +1,4 @@
-# install.ps1 — 把启动观察者装进 DSH profile（开启「真实插件激活进度」）
+# install.ps1 — 把启动观察者装进 DSH profile（开启「真实启动进度」的插件激活计数）
 #
 # 做了什么：
 #   1. 备份 profile\package.json 到 backup\
