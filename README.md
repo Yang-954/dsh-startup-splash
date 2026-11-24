@@ -1,110 +1,142 @@
 # dsh-startup-splash
 
-给 [DeepSeek Harness](https://github.com/deepseek-ai) 加一块启动画面：启动的那十几秒显示**真实的启动进度**，窗口出现后自动关闭。
+给 DeepSeek Harness 加一块**启动画面**：启动那十几秒显示真实进度，主窗口出现后自动关闭。
 
-进度分**四段**，每段都由真实信号驱动，不靠时间猜：
+当前版本是 **Rust 实现（0.1.2）**：原生窗口 + WebView2，无控制台、无边框、启动失败可见。
+早期 PowerShell 版已退役，机制说明保留在 [docs/legacy-powershell-design.md](docs/legacy-powershell-design.md)。
 
-| 阶段 | 判据 |
-|---|---|
-| ① 启动引擎 | 进程树逐个出现 + 整棵树的累计 CPU 时间 |
-| ② 加载插件 | Cordis 的 fiber 生命周期事件，统计组件什么时候真正变成 `active` |
-| ③ 准备服务 | 激活停滞 → 宿主打印 `dsh web:`（等 MCP 连接与作用域） |
-| ④ 呈现界面 | 就绪 → 主窗口真的可见 |
+## 它做了什么
 
-进度不是估的 —— 观察者插件订阅 Cordis 的 `internal/status` 事件，统计 380 个插件实例什么时候真正变成 `active`。
+```
+点击 exe
+   │
+   ├─ 0.2s  进程起来（无控制台）
+   ├─ 0.5s  无边框窗口出现（800×480，居中）
+   ├─ 1.0s  WebView2 载入启动画面，开始显示进度
+   │
+   ├─ 启动 DSH（CREATE_NO_WINDOW，不弹控制台）
+   ├─ 读 observer.jsonl        → 已激活 N / M
+   ├─ 读进程树 CPU / 内存       → 加载引擎段
+   ├─ 读 dsh-stdout.txt `dsh web:` → 就绪
+   └─ 检测可见主窗口            → 100%，0.5s 后关闭
+```
 
-![screenshot](docs/screenshot.jpg)
-
----
-
-## 特点
-
-- **真实进度**：不是假进度条，数字来自 Cordis 的 fiber 生命周期事件
-- **不会提前说完成**：插件全加载完还有 6 秒在等 MCP，那段时间条和数字一起停，如实显示「正在等待服务就绪」
-- **窗口出现才关闭**：不在 `dsh web:` 就收工，等主窗口真的可见
-- **零残留**：Edge 缓存、临时文件全在 `runtime/`，可随时整个删掉
-- **不影响启动速度**：观察者开销实测 **-0.16s**（噪声范围内）
-
----
+进度四段：**启动引擎 0→37% · 加载插件 37→54% · 加载服务 54→91% · 呈现界面 91→100%**。
 
 ## 快速开始
 
-前提：**DSH 已完全退出**（托盘图标右键 → 退出）。
+前提：**DSH 已完全退出**（托盘右键 → 退出）。
 
 ```powershell
-# 1. 安装观察者到 profile
-pwsh -NoProfile -File scripts\install.ps1
-
-# 2. 以后用这个启动
-双击 start-splash.cmd
+cargo build --release
+.\target\release\dsh-startup-splash.exe
 ```
 
-卸载：
+只想验证画面、不动 DSH：
 
 ```powershell
-pwsh -NoProfile -File scripts\uninstall.ps1
+.\target\release\dsh-startup-splash.exe --demo
 ```
 
----
+## 构建
 
-## 它显示什么
+前置：Rust 1.100+ · VS Build Tools（MSVC 14.52 + Windows SDK 26100）· WebView2 Runtime。
 
+```powershell
+cargo build --release     # 产物 target\release\dsh-startup-splash.exe，约 0.63 MB
 ```
-已激活 142 / 384 · 进程 5 · 服务 4 · CPU 8.1s · 内存 690MB      52%
-```
 
-| 段 | badge | 进度 | 说明 |
-|---|---|---|---|
-| ① 加载引擎 | 加载引擎 | 0 → 37% | 进程树累计 CPU 驱动 |
-| ② 加载插件 | 加载插件 | 37 → 54% | `active / 预期总数`，数字不动条就停 |
-| ③ 加载服务 | 加载服务 | 54 → 91% | MCP 服务进程数的增量，服务一个个被拉起来 |
-| ④ 呈现界面 | 呈现界面 | 91 → 100% | 就绪 → 窗口可见 |
+## 参数
 
-左下角 badge 实时显示**当前正在进行的任务类型**，它和进度条的分段来自同一个阶段变量 —— badge 说哪一段，条就一定停在哪一段。
-
-实测四段耗时约 **6.7 / 3.1 / 6.0 / 1.7 秒**。
-
-### 面板上有三个数字，别混在一起看
-
-| 位置 | 是什么 |
+| 参数 | 作用 |
 |---|---|
-| 右下角 `启动 12.4s` | **墙钟**：从启动器主循环开始算的秒数，与日志里的 `+12.4s` 同一个起点 |
-| 明细行 `CPU 8.1s` | **累计 CPU-秒**：整棵进程树所有线程烧掉的 CPU 总和，多核并行时可以**大于**秒数 |
-| 明细行 `已激活 142 / 384` | **计数**：Cordis fiber 真正变成 active 的个数 |
+| `--demo` | 演示模式：假进度、不启动 DSH，10 秒自动关闭 |
+| `--exe <path>` | 指定 DeepSeek Harness.exe（默认 `%LOCALAPPDATA%\Programs\DeepSeek Harness\`，或环境变量 `DSH_EXE`） |
+| `--observer <path>` | 指定观察者 jsonl（默认 `runtime\observer.jsonl`） |
+| `--ui <dir>` | 指定界面目录（默认 `ui\`） |
+| `--base <dir>` | 指定基准目录（日志、stdout/stderr 的位置） |
 
-`CPU` 不涨只说明进程在等 I/O（等磁盘、等 MCP 连接），**不代表时间停了** —— 时间看右下角那个数。
+**已有实例时不会重复启动**：检测到 DSH 在跑，直接调用 `dsh://open` 把旧窗口唤到前台，连窗口都不建（实测 575 ms）。
 
----
+## 路径解析
+
+```
+base = --base
+     > exe 所在目录（旁边存在 ui/index.html）
+     > 编译期项目目录（cargo run 时的兜底）
+```
+
+把 `exe` + `ui/` 一起拷到任意目录即可便携使用，日志跟着 exe 走；只拷 exe 会回落到项目目录。
+每轮日志开头都会写一行 `base dir:`，不用猜日志落在哪。
+
+## 日志
+
+| 文件 | 位置 | 轮转 |
+|---|---|---|
+| `launcher.log` | `base\launcher.log` | **保留最近 10 轮**（按 `boot start` 切分） |
+| `dsh-stdout.txt` | `base\dsh-stdout.txt` | 每次启动截断重写 |
+| `dsh-stderr.txt` | `base\dsh-stderr.txt` | 每次启动截断重写 |
+| `observer.jsonl` | `runtime\observer.jsonl` | **保留最近 10 轮**（按 `mount` 切分） |
+
+每轮关闭时写一行汇总：
+
+```
+summary total=18.09s engine=6.25 plugins=3.00 services=6.80 present=2.04 peak_cpu=21.4s peak_mem=1208MB procs=17
+```
 
 ## 目录
 
 ```
-start-splash.cmd   日常入口
-splash.ps1         启动器
-ui/                面板（HTML + 视频素材）
-observer/          DSH 插件（只读观察者）
-scripts/           install / uninstall / rollback / clean
-tools/             诊断工具（不参与启动）
-runtime/           运行期产物，可随时删
-backup/            profile 备份
+src/main.rs      窗口、无边框、自定义协议 dshsplash://、静态资源服务、路径解析
+src/progress.rs  启动 DSH、读 jsonl、算四段、写 state.json（内存态）、日志轮转
+src/win32.rs     进程快照/进程树/CPU/内存/可见窗口/对话框/协议唤起
+observer/        观察者插件（只读订阅 Cordis 事件，写 runtime\observer.jsonl）
+runtime/         运行期产物（jsonl），可随时删
+ui/index.html    启动画面；换素材只改 ui/video.mp4
+scripts/         observer 的安装/卸载/回滚脚本（install.ps1 / uninstall.ps1）
+docs/            legacy-powershell-design.md（PowerShell 版的设计与踩坑记录）
 ```
 
----
+## 进度是怎么来的（不靠猜）
 
-## 换画面
+| 信号 | 来源 | 用于 |
+|---|---|---|
+| 累计 CPU | `GetProcessTimes` 遍历进程树 | 阶段①带宽 |
+| 已激活插件数 | 观察者插件写的 `observer.jsonl` | 阶段②带宽 |
+| 服务进程数 | 进程树里非 Electron 子进程 | 阶段③带宽 |
+| `dsh web:` | 宿主 **stdout 重定向到 `dsh-stdout.txt`**，轮询该文件 | 判定就绪 |
+| 可见主窗口 | `EnumWindows` + `IsWindowVisible` | 判定呈现、收尾 |
 
-改 `ui/video.mp4` 一个文件即可。要求：**H.264 + yuv420p，1920×1080，10~20 秒**。
+> **为什么 stdout 固定写文件、绝不用管道**：启动器在主窗口出现后就退出了。若它握着 DSH stdout 的管道读端，读端一关，DSH 下一次写 stdout 就是 `EPIPE: broken pipe`，Electron 主进程会弹 "A JavaScript error occurred in the main process"。0.1.0 踩过这个坑。
 
-窗口按 16:9 设计（800×480），视频用 `object-fit: cover` 铺满，无黑边、无裁剪。
+> **进度只许前进**：阶段②的分母（总 fiber 数）会边加载边涨，阶段③的服务进程会退出，原始值都可能回退，所以最终 pct 取历史最大值。
 
----
+## 观察者插件
 
-## 更多
+`observer/` 是一个极小的 Cordis 插件，以 junction 挂在 profile 下：
 
-实现细节、踩坑记录、诊断工具用法见 [docs/DESIGN.md](docs/DESIGN.md)。
+```
+%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-startup-hook → <项目>\observer
+```
 
----
+它只订阅 `internal/plugin` / `internal/status`，每条「fiber 激活」同步追加一行到 `runtime\observer.jsonl`，异常全吞，绝不影响 DSH 启动。
 
-## License
+重装 / 卸载：
 
-MIT
+```powershell
+pwsh -NoProfile -File scripts\install.ps1
+pwsh -NoProfile -File scripts\uninstall.ps1
+```
+
+## 已知限制
+
+- **必须 DSH 完全退出**才能真正启动一次（单实例机制），在跑的实例只会被唤起
+- 首帧约 1.0 s：WebView2 冷启动无法避免；窗口本身 0.5 s 就出来了
+- 阶段带宽（37/54/91）沿用 PowerShell 版实测值，换机器/插件数量会略有偏差
+- 没有做透明与圆角（素材本身不需要）
+- 便携部署时记得连 `ui/` 一起拷
+
+## 回滚
+
+删掉 `target/`、`runtime/`、日志即可恢复“干净”状态；卸载观察者插件用 `scripts\uninstall.ps1`。
+PowerShell 版已移除，如需历史实现见 `docs/legacy-powershell-design.md` 与 git 历史。

@@ -10,11 +10,12 @@
 function Get-ProjectRoot {
     param([string]$From)
     if (-not $From) { $From = $PSScriptRoot }
-    # 如果当前目录本身就是项目根（含 splash.ps1），直接用
-    if (Test-Path (Join-Path $From 'splash.ps1')) { return $From }
+    # 项目根标记：observer\index.js（观察者插件，永远在项目里；splash.ps1 已移除）
+    $marker = 'observer\index.js'
+    if (Test-Path (Join-Path $From $marker)) { return $From }
     $parent = Split-Path $From -Parent
-    if ($parent -and (Test-Path (Join-Path $parent 'splash.ps1'))) { return $parent }
-    throw "无法定位项目根：$From 及其父目录都没有 splash.ps1"
+    if ($parent -and (Test-Path (Join-Path $parent $marker))) { return $parent }
+    throw "无法定位项目根：$From 及其父目录都没有 $marker"
 }
 
 # ---- DSH 安装位置 ----
