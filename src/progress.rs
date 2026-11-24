@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tao::event_loop::EventLoopProxy;
 
@@ -184,6 +184,29 @@ fn watch_ready(path: &Path, ready: Arc<AtomicBool>, log: PathBuf) {
             }
         }
         thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// 启动完成的标记：写在观察者 jsonl 同目录，插件看到它满 30 秒就静默。
+fn write_launch_marker(opts: &Options, elapsed: f64) {
+    let Some(obs) = opts.observer.as_deref() else {
+        return;
+    };
+    let Some(dir) = obs.parent() else {
+        return;
+    };
+    let marker = dir.join("launch-complete.json");
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let body = format!("{{\"at\":{at},\"elapsed\":{elapsed:.2}}}");
+    match std::fs::write(&marker, body) {
+        Ok(()) => log_line(
+            &opts.log_path,
+            &format!("launch-complete marker: {}", marker.display()),
+        ),
+        Err(e) => log_line(&opts.log_path, &format!("launch-complete marker failed: {e}")),
     }
 }
 
@@ -437,6 +460,7 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
                 &opts.log_path,
                 &format!("window visible at {:.2}s, closing splash", elapsed),
             );
+            write_launch_marker(opts, elapsed);
             log_line(
                 &opts.log_path,
                 &format!(

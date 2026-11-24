@@ -5,12 +5,16 @@
 //   * 只写：全部输出写进一个独立 jsonl 文件；
 //   * 不抛错：所有异常就地吞掉，绝不影响启动；
 //   * 不注入：绝不 ctx.provide / ctx.set 任何服务。
+//   * 启动结束后 30 秒静默：启动器在主窗口出现时写 `runtime/launch-complete.json`，
+//     插件见标记满 30 秒即退订并关闭文件，之后不再在主进程里产生同步写开销；
+//     没有标记（不经过启动器）时用挂载后 3 分钟兜底。
 //
 // 输出行：
 //   {type:'mount',   pid, at}
 //   {type:'entries', at, count, sample:[...]}   ← loader 条目表快照
 //   {type:'step',    at, count, id, name}       ← 每有一个新条目被初始化
 //   {type:'error',   at, where, message}
+//   {type:'silenced',at, reason, elapsedMs}     ← 静默标记（之后不再有输出）
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -189,7 +193,50 @@ export function apply(ctx) {
     };
 
     const target = ctx.root ?? ctx;
-    target.on('internal/plugin', (fiber) => {
+
+    // ── 启动结束后 30 秒静默 ──
+    // 「启动结束」由启动器在主窗口出现时写 `runtime/launch-complete.json` 标记；
+    // 插件看到标记满 30 秒就退订并关闭文件，之后运行期不再产生同步写开销。
+    // 不经过启动器启动（没有标记）时，用挂载后 3 分钟兜底。
+    // 用轮询而不是 setTimeout：插件加载期事件循环会被同步初始化占满，定时器
+    // 可能根本不触发（本文档 §3 记录过同类问题）；启动结束后轮询已无压力。
+    const RUNTIME_DIR = path.join(HERE, '..', 'runtime');
+    const MARKER = path.join(RUNTIME_DIR, 'launch-complete.json');
+    const QUIET_AFTER_MS = 30000;
+    const FALLBACK_MS = 180000;
+    const CHECK_MS = 5000;
+    const MOUNTED_AT = Date.now();
+    let quieted = false;
+
+    // 上一轮遗留的标记必须清掉，否则本轮会被立刻判定为「启动已结束」。
+    try { fs.unlinkSync(MARKER); } catch { /* 不存在就算了 */ }
+
+    const quiet = (reason) => {
+      if (quieted) return;
+      quieted = true;
+      try { clearInterval(watchTimer); } catch { /* ignore */ }
+      try { target.off('internal/plugin', onPlugin); } catch { /* ignore */ }
+      try { target.off('internal/status', onStatus); } catch { /* ignore */ }
+      write({ type: 'silenced', at: Date.now(), reason, elapsedMs: Date.now() - MOUNTED_AT });
+      try { if (fd !== null) { fs.closeSync(fd); fd = null; } } catch { /* ignore */ }
+      broken = true;
+    };
+
+    const watchTimer = setInterval(() => {
+      if (quieted) return;
+      try {
+        const st = fs.statSync(MARKER);
+        if (Date.now() - st.mtimeMs >= QUIET_AFTER_MS) return quiet('launch-complete+30s');
+      } catch { /* 还没有标记 */ }
+      if (Date.now() - MOUNTED_AT > FALLBACK_MS) quiet('fallback-timeout');
+    }, CHECK_MS);
+    try { watchTimer.unref?.(); } catch { /* ignore */ }
+
+    const expired = () => Date.now() - MOUNTED_AT > FALLBACK_MS;
+
+    const onPlugin = (fiber) => {
+      if (quieted) return;
+      if (expired()) return quiet('fallback-timeout');
       try {
         const uid = fiber?.uid;
         if (uid === undefined || uid === null) return;
@@ -199,9 +246,11 @@ export function apply(ctx) {
       } catch (error) {
         write({ type: 'error', at: Date.now(), where: 'internal/plugin', message: String(error?.message ?? error) });
       }
-    });
+    };
 
-    target.on('internal/status', (fiber, oldState) => {
+    const onStatus = (fiber, oldState) => {
+      if (quieted) return;
+      if (expired()) return quiet('fallback-timeout');
       try {
         const uid = fiber?.uid;
         if (uid === undefined || uid === null) return;
@@ -222,7 +271,10 @@ export function apply(ctx) {
       } catch (error) {
         write({ type: 'error', at: Date.now(), where: 'internal/status', message: String(error?.message ?? error) });
       }
-    });
+    };
+
+    target.on('internal/plugin', onPlugin);
+    target.on('internal/status', onStatus);
 
     write({ type: 'watching', at: Date.now(), events: ['internal/plugin', 'internal/status', 'internal/config'] });
   } catch (error) {

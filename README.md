@@ -2,8 +2,8 @@
 
 给 DeepSeek Harness 加一块**启动画面**：启动那十几秒显示真实进度，主窗口出现后自动关闭。
 
-当前版本是 **Rust 实现（0.1.2）**：原生窗口 + WebView2，无控制台、无边框、启动失败可见。
-早期 PowerShell 版已退役，机制说明保留在 [docs/legacy-powershell-design.md](docs/legacy-powershell-design.md)。
+当前版本是 **Rust 实现（0.1.4）**：原生窗口 + WebView2，无控制台、无边框、启动失败可见。
+早期 PowerShell 版已退役，机制说明保留在 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 它做了什么
 
@@ -94,7 +94,7 @@ observer/        观察者插件（只读订阅 Cordis 事件，写 runtime\obse
 runtime/         运行期产物（jsonl），可随时删
 ui/index.html    启动画面；换素材只改 ui/video.mp4
 scripts/         observer 的安装/卸载/回滚脚本（install.ps1 / uninstall.ps1）
-docs/            legacy-powershell-design.md（PowerShell 版的设计与踩坑记录）
+docs/            DESIGN.md（PowerShell 版设计与踩坑记录，已标注退役）
 ```
 
 ## 进度是怎么来的（不靠猜）
@@ -124,6 +124,8 @@ docs/            legacy-powershell-design.md（PowerShell 版的设计与踩坑�
 
 它只订阅 `internal/plugin` / `internal/status`，每条「fiber 激活」同步追加一行到 `runtime\observer.jsonl`，异常全吞，绝不影响 DSH 启动。
 
+**启动结束后 30 秒自动静默**：启动器在主窗口出现时写 `runtime\launch-complete.json`，插件看到该标记满 30 秒即退订并关闭文件，之后运行期不再产生同步写开销；不经过启动器启动（没有标记）时用挂载后 3 分钟兜底。静默时会写一行 `{"type":"silenced"}`。
+
 重装 / 卸载：
 
 ```powershell
@@ -142,4 +144,4 @@ pwsh -NoProfile -File scripts\uninstall.ps1
 ## 回滚
 
 删掉 `target/`、`runtime/`、日志即可恢复“干净”状态；卸载观察者插件用 `scripts\uninstall.ps1`。
-PowerShell 版已移除，如需历史实现见 `docs/legacy-powershell-design.md` 与 git 历史。
+PowerShell 版已移除，如需历史实现见 `docs/DESIGN.md` 与 git 历史。
