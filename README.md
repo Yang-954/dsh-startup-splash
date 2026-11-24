@@ -16,7 +16,7 @@
    │
    ├─ 启动 DSH（CREATE_NO_WINDOW，不弹控制台）
    ├─ 读 observer.jsonl        → 已激活 N / M
-   ├─ 读进程树 CPU / 内存       → 加载引擎段
+   ├─ 读进程树（进程数 / 内存）  → 加载引擎段（按进程数推进，内存只展示）
    ├─ 读 dsh-stdout.txt `dsh web:` → 就绪
    └─ 检测可见主窗口            → 100%，0.5s 后关闭
 ```
@@ -81,7 +81,7 @@ base = --base
 每轮关闭时写一行汇总：
 
 ```
-summary total=18.09s engine=6.25 plugins=3.00 services=6.80 present=2.04 peak_cpu=21.4s peak_mem=1208MB procs=17
+summary total=18.09s engine=6.25 plugins=3.00 services=6.80 present=2.04 peak_mem=1208MB procs=17
 ```
 
 ## 目录
@@ -89,7 +89,7 @@ summary total=18.09s engine=6.25 plugins=3.00 services=6.80 present=2.04 peak_cp
 ```
 src/main.rs      窗口、无边框、自定义协议 dshsplash://、静态资源服务、路径解析
 src/progress.rs  启动 DSH、读 jsonl、算四段、写 state.json（内存态）、日志轮转
-src/win32.rs     进程快照/进程树/CPU/内存/可见窗口/对话框/协议唤起
+src/win32.rs     进程快照/进程树/内存/可见窗口/对话框/协议唤起
 observer/        观察者插件（只读订阅 Cordis 事件，写 runtime\observer.jsonl）
 runtime/         运行期产物（jsonl），可随时删
 ui/index.html    启动画面；换素材只改 ui/video.mp4
@@ -101,11 +101,14 @@ docs/            legacy-powershell-design.md（PowerShell 版的设计与踩坑�
 
 | 信号 | 来源 | 用于 |
 |---|---|---|
-| 累计 CPU | `GetProcessTimes` 遍历进程树 | 阶段①带宽 |
+| 进程树进程数 | 进程快照（父子边带创建时间校验） | 阶段①带宽 |
 | 已激活插件数 | 观察者插件写的 `observer.jsonl` | 阶段②带宽 |
 | 服务进程数 | 进程树里非 Electron 子进程 | 阶段③带宽 |
+| 进程树内存 | `K32GetProcessMemoryInfo` | **只展示，不驱动进度** |
 | `dsh web:` | 宿主 **stdout 重定向到 `dsh-stdout.txt`**，轮询该文件 | 判定就绪 |
 | 可见主窗口 | `EnumWindows` + `IsWindowVisible` | 判定呈现、收尾 |
+
+> **为什么不显示 CPU 时间（0.1.3 起移除）**：CPU 秒是“工作量”，墙钟是“时间”，两个不同口径。启动期大量时间在等 I/O，CPU 数字平着不动，展示出来只会让人误判成“卡住”；反过来多核并行时 CPU 秒又会大于实际秒数。所以只保留**内存占用**（它是真实占用，不涉及口径换算），阶段①改用进程数推进——**进程出现才前进，否则停在原地**。
 
 > **为什么 stdout 固定写文件、绝不用管道**：启动器在主窗口出现后就退出了。若它握着 DSH stdout 的管道读端，读端一关，DSH 下一次写 stdout 就是 `EPIPE: broken pipe`，Electron 主进程会弹 "A JavaScript error occurred in the main process"。0.1.0 踩过这个坑。
 

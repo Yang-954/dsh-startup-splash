@@ -1,6 +1,6 @@
 //! 启动进度引擎：拉起 DSH、读观察者 jsonl、算四段进度、写 state.json（内存态）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -266,7 +266,6 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     }
     let mut observer = Observer::new(opts.observer.clone());
     let mut members: Vec<win32::ProcEntry> = Vec::new();
-    let mut cpu_peak: HashMap<u32, (u64, f64)> = HashMap::new();
     let mut last_visible = false;
     let mut visible_since: Option<Instant> = None;
     let mut tick: u32 = 0;
@@ -278,7 +277,6 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     let mut t_phase2 = 0.0f64;
     let mut t_phase3 = 0.0f64;
     let mut t_phase4 = 0.0f64;
-    let mut peak_cpu = 0.0f64;
     let mut peak_mem = 0u64;
 
     loop {
@@ -317,12 +315,6 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         if tick % 3 == 1 {
             let snap = win32::snapshot();
             members = win32::tree(&snap, root_pid);
-            for p in &members {
-                let e = cpu_peak.entry(p.pid).or_insert((p.created, 0.0));
-                if p.created == e.0 && p.cpu > e.1 {
-                    e.1 = p.cpu;
-                }
-            }
             let pids: HashSet<u32> = members.iter().map(|p| p.pid).collect();
             last_visible = !pids.is_empty() && win32::visible_window_for(&pids);
             if last_visible {
@@ -334,11 +326,7 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
 
         observer.poll();
 
-        let cpu: f64 = cpu_peak.values().map(|(_, c)| c).sum();
         let mem_mb: u64 = members.iter().map(|p| p.mem).sum::<u64>() / (1024 * 1024);
-        if cpu > peak_cpu {
-            peak_cpu = cpu;
-        }
         if mem_mb > peak_mem {
             peak_mem = mem_mb;
         }
@@ -391,7 +379,7 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         }
 
         let raw_pct = match phase {
-            1 => (37.0 * (1.0 - (-cpu / 8.0).exp())).min(36.5),
+            1 => (37.0 * (procs as f64 / 6.0)).min(36.5),
             2 => {
                 let ratio = if observer.total > 0 {
                     observer.active as f64 / observer.total as f64
@@ -426,7 +414,7 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
             3 => "加载服务",
             _ => "呈现界面",
         };
-        let mut detail = format!("进程 {procs} · CPU {cpu:.1}s · 内存 {mem_mb}MB");
+        let mut detail = format!("进程 {procs} · 内存 {mem_mb}MB");
         if phase >= 2 {
             detail = format!("已激活 {} / {} · {detail}", observer.active, observer.total);
         }
@@ -452,7 +440,7 @@ fn run_inner(opts: &Options, shared: &Arc<Shared>) -> Result<(), String> {
             log_line(
                 &opts.log_path,
                 &format!(
-                    "summary total={elapsed:.2}s engine={:.2} plugins={:.2} services={:.2} present={:.2} peak_cpu={peak_cpu:.1}s peak_mem={peak_mem}MB procs={procs}",
+                    "summary total={elapsed:.2}s engine={:.2} plugins={:.2} services={:.2} present={:.2} peak_mem={peak_mem}MB procs={procs}",
                     t_phase2,
                     (t_phase3 - t_phase2).max(0.0),
                     (t_phase4 - t_phase3).max(0.0),

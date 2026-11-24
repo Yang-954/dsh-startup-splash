@@ -1,4 +1,4 @@
-//! 最小 Win32 封装：进程快照 / 进程树 / CPU / 窗口探测 / 对话框 / 协议唤起。
+//! 最小 Win32 封装：进程快照 / 进程树 / 内存 / 窗口探测 / 对话框 / 协议唤起。
 //!
 //! 只做启动器需要的那几件事，不引任何第三方封装。
 
@@ -28,11 +28,11 @@ pub struct ProcEntry {
     pub ppid: u32,
     pub name: String,
     pub created: u64,
-    pub cpu: f64,
     pub mem: u64,
 }
 
-/// 一次进程快照，附带 CPU 时间与内存。单次约 1~3 ms。
+/// 一次进程快照，附带内存。单次约 1~3 ms。
+/// CPU 时间不再采集：CPU 秒与墙钟是两个口径，展示出来只会误导。
 pub fn snapshot() -> Vec<ProcEntry> {
     let mut out = Vec::new();
     unsafe {
@@ -48,13 +48,12 @@ pub fn snapshot() -> Vec<ProcEntry> {
                 let name = String::from_utf16_lossy(&entry.szExeFile)
                     .trim_end_matches('\0')
                     .to_string();
-                let (created, cpu, mem) = process_stats(entry.th32ProcessID);
+                let (created, mem) = process_stats(entry.th32ProcessID);
                 out.push(ProcEntry {
                     pid: entry.th32ProcessID,
                     ppid: entry.th32ParentProcessID,
                     name,
                     created,
-                    cpu,
                     mem,
                 });
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -67,21 +66,21 @@ pub fn snapshot() -> Vec<ProcEntry> {
     out
 }
 
-unsafe fn process_stats(pid: u32) -> (u64, f64, u64) {
+unsafe fn process_stats(pid: u32) -> (u64, u64) {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return (0, 0.0, 0);
+            return (0, 0);
         };
         let mut created = FILETIME::default();
         let mut exited = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let mut cpu = 0.0;
         let mut created_u64 = 0;
+        // GetProcessTimes 仍要调：创建时间用于识别 pid 复用，避免假父子边。
         if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok() {
             created_u64 = filetime_to_u64(created);
-            cpu = (filetime_to_u64(kernel) + filetime_to_u64(user)) as f64 / 10_000_000.0;
         }
+        let _ = (kernel, user, exited);
         let mut counters = PROCESS_MEMORY_COUNTERS::default();
         counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         let mut mem = 0u64;
@@ -89,7 +88,7 @@ unsafe fn process_stats(pid: u32) -> (u64, f64, u64) {
             mem = counters.WorkingSetSize as u64;
         }
         let _ = CloseHandle(handle);
-        (created_u64, cpu, mem)
+        (created_u64, mem)
     }
 }
 
