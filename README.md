@@ -2,7 +2,7 @@
 
 给 DeepSeek Harness 加一块**启动画面**：启动那十几秒显示真实进度，主窗口出现后自动关闭。
 
-当前版本是 **Rust 实现（0.1.4）**：原生窗口 + WebView2，无控制台、无边框、启动失败可见。
+当前版本是 **Rust 实现（0.2.0）**：原生窗口 + WebView2，无控制台、无边框、启动失败可见。
 早期 PowerShell 版已退役，机制说明保留在 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 它做了什么
@@ -43,8 +43,41 @@ cargo build --release
 前置：Rust 1.100+ · VS Build Tools（MSVC 14.52 + Windows SDK 26100）· WebView2 Runtime。
 
 ```powershell
-cargo build --release     # 产物 target\release\dsh-startup-splash.exe，约 0.63 MB
+cargo build --release     # 产物 target\release\dsh-startup-splash.exe，约 5.4 MB（含内嵌素材）
 ```
+
+## 部署：单文件或带素材，都行
+
+**单文件**——只拷 exe，界面来自编译期内嵌资源，拷到哪都能跑：
+
+```
+D:\Tools\dsh-splash\dsh-startup-splash.exe
+```
+
+**带素材**——exe 旁边放 `ui/`，则优先用外部文件，换素材不必重新编译：
+
+```
+D:\Tools\dsh-splash\
+├── dsh-startup-splash.exe
+└── ui\
+    ├── index.html
+    ├── video.mp4      ← 换这个即可换背景
+    ├── poster.jpg
+    └── logo.svg
+```
+
+查找顺序：`--ui` → exe 旁边 `ui/` → `--base` 下 `ui/` → **内嵌**。命中外部就完全用外部，不做新旧混搭。
+
+## 缓存与日志落在哪
+
+| 内容 | 位置 | 说明 |
+|---|---|---|
+| WebView2 缓存 | `%LOCALAPPDATA%\dsh-startup-splash\WebView2\` | **不在 exe 旁边**，约 9 MB，可随时删 |
+| `launcher.log` | exe 所在目录 | 10 轮轮转 |
+| `dsh-stdout.txt` / `dsh-stderr.txt` | exe 所在目录 | 每次启动截断重写 |
+| `observer.jsonl` | 项目目录 `runtime\` | 由观察者插件决定，与 exe 位置无关 |
+
+> 0.1.x 曾把缓存建在 exe 同级的 `<exe 名>.WebView2` 目录（约 10 MB）。放桌面时会多一个碍眼的文件夹，0.2.0 起固定到 AppData。旧目录可以手动删。
 
 ## 参数
 
@@ -53,7 +86,7 @@ cargo build --release     # 产物 target\release\dsh-startup-splash.exe，约 0
 | `--demo` | 演示模式：假进度、不启动 DSH，10 秒自动关闭 |
 | `--exe <path>` | 指定 DeepSeek Harness.exe（默认 `%LOCALAPPDATA%\Programs\DeepSeek Harness\`，或环境变量 `DSH_EXE`） |
 | `--observer <path>` | 指定观察者 jsonl（默认 `runtime\observer.jsonl`） |
-| `--ui <dir>` | 指定界面目录（默认 `ui\`） |
+| `--ui <dir>` | 指定界面目录（默认优先 exe 旁边 `ui\`，没有则用内嵌资源） |
 | `--base <dir>` | 指定基准目录（日志、stdout/stderr 的位置） |
 
 **已有实例时不会重复启动**：检测到 DSH 在跑，直接调用 `dsh://open` 把旧窗口唤到前台，连窗口都不建（实测 575 ms）。
@@ -62,12 +95,11 @@ cargo build --release     # 产物 target\release\dsh-startup-splash.exe，约 0
 
 ```
 base = --base
-     > exe 所在目录（旁边存在 ui/index.html）
-     > 编译期项目目录（cargo run 时的兜底）
+     > exe 所在目录
+     > 编译期项目目录（仅 cargo run 的 target\ 产物走这条）
 ```
 
-把 `exe` + `ui/` 一起拷到任意目录即可便携使用，日志跟着 exe 走；只拷 exe 会回落到项目目录。
-每轮日志开头都会写一行 `base dir:`，不用猜日志落在哪。
+日志跟着 exe 走，拷到任意位置都行。每轮日志开头会写 `base dir:` 与 `ui source:`（`embedded` 或 `external <路径>`），不用猜。
 
 ## 日志
 
@@ -88,6 +120,7 @@ summary total=18.09s engine=6.25 plugins=3.00 services=6.80 present=2.04 peak_me
 
 ```
 src/main.rs      窗口、无边框、自定义协议 dshsplash://、静态资源服务、路径解析
+src/assets.rs    界面资源：内嵌表 + 外部优先的解析
 src/progress.rs  启动 DSH、读 jsonl、算四段、写 state.json（内存态）、日志轮转
 src/win32.rs     进程快照/进程树/内存/可见窗口/对话框/协议唤起
 observer/        观察者插件（只读订阅 Cordis 事件，写 runtime\observer.jsonl）

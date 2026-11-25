@@ -5,6 +5,7 @@
 //! 与 PowerShell 版同脸不同引擎：窗口先出（无控制台、无边框），
 //! 进度由观察者插件的 observer.jsonl + 进程树 + 宿主 stdout 真实驱动。
 
+mod assets;
 mod progress;
 mod win32;
 
@@ -82,13 +83,22 @@ const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 /// 基准目录：`--base` > exe 旁边（存在 ui/index.html）> 编译期项目目录。
 /// 前者让 exe 可以整体拷走，后者保证 `cargo run` 期间日志仍在项目里。
+/// 基准目录：日志、stdout/stderr 的落点。
+///
+/// `--base` 显式指定优先；否则用 exe 所在目录——这样 exe 拷到哪，日志就跟到哪，
+/// 不再依赖项目目录。只有 `cargo run` / `cargo build` 的产物（位于 `target\`）
+/// 才回退到项目目录，方便开发时集中查看。
 fn resolve_base(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
         return p;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join("ui").join("index.html").exists() {
+            let in_target = dir
+                .parent()
+                .map(|p| p.file_name().is_some_and(|n| n == "target"))
+                .unwrap_or(false);
+            if !in_target {
                 return dir.to_path_buf();
             }
         }
@@ -96,15 +106,18 @@ fn resolve_base(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(MANIFEST_DIR)
 }
 
-fn resolve_ui(base: &Path, explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(p) = explicit {
-        return p;
-    }
-    let beside = base.join("ui");
-    if beside.join("index.html").exists() {
-        return beside;
-    }
-    PathBuf::from(MANIFEST_DIR).join("ui")
+/// WebView2 的缓存目录：固定放到用户 AppData，而不是 exe 旁边。
+///
+/// 默认行为是 `<exe 名>.WebView2` 建在 exe 同级目录，实测约 10 MB
+/// （GrShaderCache / BrowserMetrics / GPUCache 等）。放桌面、放只读目录
+/// 都会出问题，所以这里显式指定到 %LOCALAPPDATA%。
+fn webview_data_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("dsh-startup-splash").join("WebView2");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn resolve_observer(base: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -152,7 +165,22 @@ fn run() -> Result<(), String> {
     progress::log_line(&log_path, "boot start");
     // 先写本轮标记再裁剪：保证「保留最近 10 轮（含本轮）」。
     progress::trim_log(&log_path, 10);
-    let ui_dir = resolve_ui(&base, args.ui.clone());
+    let ui = assets::resolve(args.ui.clone(), &base);
+    progress::log_line(
+        &log_path,
+        &format!(
+            "ui source: {}",
+            match &ui {
+                assets::Source::External(p) => format!("external {}", p.display()),
+                assets::Source::Embedded => "embedded".to_string(),
+            }
+        ),
+    );
+    let shared = Arc::new(Shared {
+        json: std::sync::Mutex::new(String::from("{}")),
+        finished: std::sync::atomic::AtomicBool::new(false),
+    });
+
     let observer = resolve_observer(&base, args.observer.clone());
     progress::log_line(&log_path, &format!("base dir: {}", base.display()));
 
@@ -163,15 +191,6 @@ fn run() -> Result<(), String> {
             .or_else(default_dsh_exe)
             .ok_or_else(|| "找不到 DeepSeek Harness.exe，请用 --exe 指定路径".to_string())?
     };
-
-    if !ui_dir.join("index.html").exists() {
-        return Err(format!("找不到界面文件：{}", ui_dir.join("index.html").display()));
-    }
-
-    let shared = Arc::new(Shared {
-        json: std::sync::Mutex::new(String::from("{}")),
-        finished: std::sync::atomic::AtomicBool::new(false),
-    });
 
     // 已有实例：不建窗、不启动，直接把旧窗口唤到前台。
     if !args.demo {
@@ -205,10 +224,10 @@ fn run() -> Result<(), String> {
         window.set_outer_position(PhysicalPosition::new(x, y));
     }
 
-    let ui = ui_dir.clone();
     let shared_web = shared.clone();
     let log_web = log_path.clone();
-    let webview = WebViewBuilder::new()
+    let mut web_context = wry::WebContext::new(Some(webview_data_dir()));
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_custom_protocol(
             "dshsplash".into(),
             move |_id, req| serve(&ui, &shared_web, &log_web, req),
@@ -251,25 +270,8 @@ fn run() -> Result<(), String> {
     });
 }
 
-fn mime_for(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
-    }
-}
-
 fn serve(
-    ui_dir: &Path,
+    ui: &assets::Source,
     shared: &Arc<Shared>,
     log_path: &Path,
     req: Request<Vec<u8>>,
@@ -294,16 +296,26 @@ fn serve(
     if name == "index.html" && FIRST_UI.swap(false, Ordering::SeqCst) {
         progress::log_line(log_path, "splash page served");
     }
-    let file = ui_dir.join(name);
-    match std::fs::read(&file) {
-        Ok(bytes) => Response::builder()
-            .header(CONTENT_TYPE, mime_for(name))
+
+    // 内嵌：直接从 exe 里取；外部：读磁盘
+    if let Some((bytes, mime)) = ui.read(name) {
+        return Response::builder()
+            .header(CONTENT_TYPE, mime)
             .header("cache-control", "no-store")
-            .body(Cow::Owned(bytes))
-            .unwrap(),
-        Err(_) => Response::builder()
-            .status(404)
-            .body(Cow::Owned(Vec::new()))
-            .unwrap(),
+            .body(Cow::Owned(bytes.to_vec()))
+            .unwrap();
     }
+    if let Some(dir) = ui.dir() {
+        if let Ok(bytes) = std::fs::read(dir.join(name)) {
+            return Response::builder()
+                .header(CONTENT_TYPE, assets::mime_for(name))
+                .header("cache-control", "no-store")
+                .body(Cow::Owned(bytes))
+                .unwrap();
+        }
+    }
+    Response::builder()
+        .status(404)
+        .body(Cow::Owned(Vec::new()))
+        .unwrap()
 }
