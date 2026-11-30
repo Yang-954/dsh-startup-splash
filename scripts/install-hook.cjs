@@ -4,7 +4,7 @@ let t = fs.readFileSync(p, 'utf8');
 if (!t.includes('"dsh-startup-hook"')) {
   t = t.replace(
     /("dsh-skill-mcp-panel": "[^"]+",\n)/,
-    '$1    "dsh-startup-hook": "link:D:/yang/日常非项目活动/code/dsh-startup-hook/observer",\n'
+    '$1    "dsh-startup-hook": "link:D:/yang/personal-workspace/code/dsh-startup-hook/observer",\n'
   );
   t = t.replace(
     /("@deepseek-ai\/dsh-experimental-auto-review",\n)/,
