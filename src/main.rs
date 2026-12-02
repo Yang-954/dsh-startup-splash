@@ -81,29 +81,71 @@ fn parse_args() -> Args {
 
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
-/// 基准目录：`--base` > exe 旁边（存在 ui/index.html）> 编译期项目目录。
-/// 前者让 exe 可以整体拷走，后者保证 `cargo run` 期间日志仍在项目里。
 /// 基准目录：日志、stdout/stderr 的落点。
 ///
-/// `--base` 显式指定优先；否则用 exe 所在目录——这样 exe 拷到哪，日志就跟到哪，
-/// 不再依赖项目目录。只有 `cargo run` / `cargo build` 的产物（位于 `target\`）
-/// 才回退到项目目录，方便开发时集中查看。
+/// 解析顺序：`--base` > exe 旁边 > 运行期工程根目录 > 编译期目录 > 用户目录兜底。
+///
+/// **为什么不能只认编译期目录**：旧实现把「exe 在 `target\` 下」一律当成 cargo
+/// 产物，回退到编译期 `CARGO_MANIFEST_DIR`。工程一旦搬家（改名/移动），那条路径
+/// 就失效了，而日志目录又必须是 `base\dsh-stdout.txt`——目录不存在，
+/// `File::create` 直接报 `os error 3`，启动器弹「无法创建 …：系统找不到指定的路径」。
+///
+/// 现在的规则：
+///   * exe 不在 `target\` 下 → exe 所在目录（便携部署，拷到哪日志跟到哪）；
+///   * exe 在 `target\<profile>\` 下 → 上两级取**运行期**工程根目录，
+///     目录搬家后依然正确；
+///   * 再不行才用编译期目录，且必须能建出来；
+///   * 兜底 `%LOCALAPPDATA%\dsh-startup-splash`——日志永远有地方落，
+///     绝不因为「日志目录不存在」就让整个启动失败。
 fn resolve_base(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
+        let _ = std::fs::create_dir_all(&p);
         return p;
     }
+    for cand in base_candidates() {
+        // 建得出来才算数：不可写的目录当没这个候选
+        if std::fs::create_dir_all(&cand).is_ok() {
+            return cand;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// 基准目录候选，按优先级排列。
+fn base_candidates() -> Vec<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let in_target = dir
-                .parent()
-                .map(|p| p.file_name().is_some_and(|n| n == "target"))
-                .unwrap_or(false);
-            if !in_target {
-                return dir.to_path_buf();
+            match cargo_project_root(dir) {
+                // cargo 产物：上两级是工程根（搬家后依然对）
+                Some(root) => cands.push(root),
+                // 便携部署：日志跟 exe 走
+                None => cands.push(dir.to_path_buf()),
             }
         }
     }
-    PathBuf::from(MANIFEST_DIR)
+    // 编译期目录：工程没搬家时它就等于运行期工程根；搬家后可能已不存在
+    cands.push(PathBuf::from(MANIFEST_DIR));
+    // 兜底：用户目录下的固定位置
+    cands.push(user_base());
+    cands
+}
+
+/// `…\target\release\` → `…\`（工程根目录）；不是 cargo 产物则返回 None。
+fn cargo_project_root(dir: &Path) -> Option<PathBuf> {
+    let target = dir.parent()?;
+    if !target.file_name().is_some_and(|n| n == "target") {
+        return None;
+    }
+    target.parent().map(|p| p.to_path_buf())
+}
+
+/// 用户目录下的固定落点（与 WebView2 缓存同源）。
+fn user_base() -> PathBuf {
+    std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("dsh-startup-splash")
 }
 
 /// WebView2 的缓存目录：固定放到用户 AppData，而不是 exe 旁边。

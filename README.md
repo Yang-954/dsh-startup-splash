@@ -73,8 +73,8 @@ D:\Tools\dsh-splash\
 | 内容 | 位置 | 说明 |
 |---|---|---|
 | WebView2 缓存 | `%LOCALAPPDATA%\dsh-startup-splash\WebView2\` | **不在 exe 旁边**，约 9 MB，可随时删 |
-| `launcher.log` | exe 所在目录 | 10 轮轮转 |
-| `dsh-stdout.txt` / `dsh-stderr.txt` | exe 所在目录 | 每次启动截断重写 |
+| `launcher.log` | 基准目录 `base\`（见「路径解析」） | 10 轮轮转 |
+| `dsh-stdout.txt` / `dsh-stderr.txt` | 基准目录 `base\` | 每次启动截断重写 |
 | `observer.jsonl` | 项目目录 `runtime\` | 由观察者插件决定，与 exe 位置无关 |
 
 > 0.1.x 曾把缓存建在 exe 同级的 `<exe 名>.WebView2` 目录（约 10 MB）。放桌面时会多一个碍眼的文件夹，0.2.0 起固定到 AppData。旧目录可以手动删。
@@ -95,11 +95,21 @@ D:\Tools\dsh-splash\
 
 ```
 base = --base
-     > exe 所在目录
-     > 编译期项目目录（仅 cargo run 的 target\ 产物走这条）
+     > 运行期工程根目录（exe 在 target\<profile>\ 下时，取上两级）
+     > exe 所在目录（便携部署，拷到哪日志跟到哪）
+     > 编译期项目目录（仅当它还在）
+     > %LOCALAPPDATA%\dsh-startup-splash（兜底）
 ```
 
 日志跟着 exe 走，拷到任意位置都行。每轮日志开头会写 `base dir:` 与 `ui source:`（`embedded` 或 `external <路径>`），不用猜。
+
+**为什么不能只认编译期目录**：旧版本把「exe 在 `target\` 下」一律当成 cargo 产物，回退到编译期 `CARGO_MANIFEST_DIR`。
+工程一旦改名或搬家，那条路径就失效了，而日志必须写在 `base\dsh-stdout.txt`——目录不存在，
+`File::create` 直接报 `os error 3`，启动器弹「无法创建 …dsh-stdout.txt：系统找不到指定的路径」。
+现在的规则按**运行期**实际路径推导，并保证 `base` 目录能建出来：**不会再因为日志目录不存在就让启动失败**。
+
+> 遇到上面那个报错，而 `base dir:` 又指向一个已经不存在的目录，说明 exe 是工程搬家前编译的：
+> 在工程当前目录重新 `cargo build --release` 即可（编译期路径会随之刷新）。
 
 ## 日志
 
